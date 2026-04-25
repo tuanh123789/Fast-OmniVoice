@@ -119,11 +119,23 @@ class GenerationTask:
     ref_audio_tokens: List[Optional[torch.Tensor]]
     ref_rms: List[Optional[float]]
     speed: Optional[List[float]] = None
+    prefill_layer0: Optional[List[Optional[torch.Tensor]]] = None
 
     def get_indices(self, config: OmniVoiceGenerationConfig, frame_rate: int):
         threshold = int(config.audio_chunk_threshold * frame_rate)
-        short_idx = [i for i, l in enumerate(self.target_lens) if l <= threshold]
-        long_idx = [i for i, l in enumerate(self.target_lens) if l > threshold]
+        # If prefill_layer0 is provided, force those items into short_idx
+        # (no chunking when layer 0 is pre-filled).
+        short_idx = []
+        long_idx = []
+        for i, l in enumerate(self.target_lens):
+            has_prefill = (
+                self.prefill_layer0 is not None
+                and self.prefill_layer0[i] is not None
+            )
+            if has_prefill or l <= threshold:
+                short_idx.append(i)
+            else:
+                long_idx.append(i)
         return short_idx, long_idx
 
     def slice_task(self, indices: List[int]):
@@ -139,6 +151,7 @@ class GenerationTask:
             ref_audio_tokens=[self.ref_audio_tokens[i] for i in indices],
             ref_rms=[self.ref_rms[i] for i in indices],
             speed=[self.speed[i] for i in indices] if self.speed else None,
+            prefill_layer0=[self.prefill_layer0[i] for i in indices] if self.prefill_layer0 else None,
         )
 
 
@@ -473,6 +486,7 @@ class OmniVoice(PreTrainedModel):
         instruct: Union[str, list[str], None] = None,
         duration: Union[float, list[Optional[float]], None] = None,
         speed: Union[float, list[Optional[float]], None] = None,
+        codebook0_tokens: Union[torch.Tensor, list[torch.Tensor], None] = None,
         generation_config: Optional[OmniVoiceGenerationConfig] = None,
         **kwargs,
     ) -> list[torch.Tensor]:
@@ -505,6 +519,11 @@ class OmniVoice(PreTrainedModel):
             speed: Speaking speed factor. ``> 1.0`` for faster, ``< 1.0`` for
                 slower. If a list, one value per item. ``None`` (default) uses
                 the model's default estimation.
+            codebook0_tokens: Pre-computed codebook layer 0 tokens. A single
+                1-D ``torch.Tensor`` of shape ``(T,)`` or a list of such
+                tensors (one per batch item). When provided, the model skips
+                duration estimation (uses ``T`` as target length) and only
+                generates codebook layers 1–7, keeping layer 0 fixed.
             generation_config: Explicit config object. If provided, takes
                 precedence over ``**kwargs``.
             **kwargs: Generation config or its fields:
@@ -549,6 +568,7 @@ class OmniVoice(PreTrainedModel):
             preprocess_prompt=gen_config.preprocess_prompt,
             speed=speed,
             duration=duration,
+            codebook0_tokens=codebook0_tokens,
         )
 
         short_idx, long_idx = full_task.get_indices(
@@ -884,6 +904,7 @@ class OmniVoice(PreTrainedModel):
         preprocess_prompt: bool = True,
         speed: Union[float, list[Optional[float]], None] = None,
         duration: Union[float, list[Optional[float]], None] = None,
+        codebook0_tokens: Union[torch.Tensor, list[torch.Tensor], None] = None,
     ) -> GenerationTask:
 
         if isinstance(text, str):
@@ -956,8 +977,23 @@ class OmniVoice(PreTrainedModel):
         else:
             durations = None
 
+        # Normalize codebook0_tokens to per-item list.
+        if codebook0_tokens is not None:
+            if isinstance(codebook0_tokens, torch.Tensor) and codebook0_tokens.dim() == 1:
+                cb0_list: List[Optional[torch.Tensor]] = [codebook0_tokens] * batch_size
+            elif isinstance(codebook0_tokens, list):
+                cb0_list = codebook0_tokens
+            else:
+                cb0_list = [codebook0_tokens] * batch_size
+        else:
+            cb0_list = [None] * batch_size
+
         num_target_tokens_list = []
         for i in range(batch_size):
+            # If codebook0_tokens is provided, use its length directly.
+            if cb0_list[i] is not None:
+                num_target_tokens_list.append(cb0_list[i].size(0))
+                continue
             # duration[i] overrides speed for estimation: use speed=1.0
             # to get the raw estimate, then override target_lens below.
             has_dur = durations is not None and durations[i] is not None
@@ -1000,6 +1036,7 @@ class OmniVoice(PreTrainedModel):
             ref_audio_tokens=ref_audio_tokens_list,
             ref_rms=ref_rms_list,
             speed=speed_list,
+            prefill_layer0=cb0_list if any(c is not None for c in cb0_list) else None,
         )
 
     def _estimate_target_tokens(self, text, ref_text, num_ref_audio_tokens, speed=1.0):
@@ -1056,7 +1093,7 @@ class OmniVoice(PreTrainedModel):
         # Build style tokens: <|denoise|> + <|lang_start|>...<|lang_end|>
         #                      + <|instruct_start|>...<|instruct_end|>
         style_text = ""
-        if denoise and ref_audio_tokens is not None:
+        if denoise:
             style_text += "<|denoise|>"
         lang_str = lang if lang else "None"
         instruct_str = instruct if instruct else "None"
@@ -1131,17 +1168,6 @@ class OmniVoice(PreTrainedModel):
 
         B = task.batch_size
 
-        for i in range(B):
-            logger.debug(
-                "Item %d — text: %s | ref_text: %s | instruct: %s | lang: %s | target_tokens: %d",
-                i,
-                task.texts[i],
-                task.ref_texts[i],
-                task.instructs[i],
-                task.langs[i],
-                task.target_lens[i],
-            )
-
         inputs_list = [
             self._prepare_inference_inputs(
                 task.texts[i],
@@ -1195,6 +1221,18 @@ class OmniVoice(PreTrainedModel):
             device=self.device,
         )
 
+        # Pre-fill codebook layer 0 if provided.
+        has_prefill = task.prefill_layer0 is not None
+        if has_prefill:
+            for i in range(B):
+                if task.prefill_layer0[i] is not None:
+                    t_len = task.target_lens[i]
+                    layer0_tok = task.prefill_layer0[i][:t_len].to(self.device)
+                    tokens[i, 0, :t_len] = layer0_tok
+                    c_len = c_lens[i]
+                    batch_input_ids[i, 0, c_len - t_len : c_len] = layer0_tok
+                    batch_input_ids[B + i, 0, :t_len] = layer0_tok
+
         timesteps = _get_time_steps(
             t_start=0.0,
             t_end=1.0,
@@ -1202,8 +1240,11 @@ class OmniVoice(PreTrainedModel):
             t_shift=gen_config.t_shift,
         ).tolist()
         schedules = []
-        for t_len in task.target_lens:
+        for i, t_len in enumerate(task.target_lens):
             total_mask = t_len * self.config.num_audio_codebook
+            # Subtract pre-filled layer 0 positions from the schedule.
+            if has_prefill and task.prefill_layer0[i] is not None:
+                total_mask -= t_len
             rem = total_mask
             sched = []
             for step in range(gen_config.num_step):
@@ -1505,17 +1546,6 @@ def _combine_text(text, ref_text: Optional[str] = None) -> str:
     chinese_range = r"[\u4e00-\u9fff]"
     pattern = rf"(?<={chinese_range})\s+|\s+(?={chinese_range})"
     full_text = re.sub(pattern, "", full_text)
-
-    # Remove whitespace immediately before special emotion tags (except
-    # [laughter]).  During training these tags have no preceding space, so
-    # the text tokenizer would mis-tokenise them if spaces were present.
-    _EMOTION_TAGS = (
-        r"sigh|confirmation-en|question-en|question-ah|question-oh|"
-        r"question-ei|question-yi|surprise-ah|surprise-oh|surprise-wa|"
-        r"surprise-yo|dissatisfaction-hnn"
-    )
-    full_text = re.sub(rf"\s+(\[({_EMOTION_TAGS})\])", r"\1", full_text)
-
     return full_text
 
 
